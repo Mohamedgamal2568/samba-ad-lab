@@ -157,5 +157,102 @@ To do it properly: map the AD group to a Unix group, or set POSIX ACLs with `set
 
 - Join a Windows client to the domain properly (`djoin` / `Add-Computer`)
 - Add a second DC for redundancy
-- Monitor it with Zabbix
 - Document a backup and restore of the domain database
+
+## Monitoring with Zabbix
+
+Second stage, same VM. Zabbix watches the domain controller.
+
+### 1. Swap
+
+2 GB of RAM is not enough for Samba AD plus MariaDB plus Zabbix. Add swap first:
+
+```bash
+sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+```
+
+### 2. Packages
+
+```bash
+sudo apt install -y mariadb-server zabbix-server-mysql zabbix-frontend-php php-mysql
+```
+
+`zabbix-apache-conf` and `zabbix-sql-scripts` do not exist on this Ubuntu release. The Apache config now ships inside `zabbix-frontend-php` and the database schema ships inside `zabbix-server-mysql`.
+
+### 3. Database
+
+```bash
+sudo systemctl enable --now mariadb
+sudo mysql -e "CREATE DATABASE zabbix CHARACTER SET utf8mb4 COLLATE utf8mb4_bin;"
+sudo mysql -e "CREATE USER 'zabbix'@'localhost' IDENTIFIED BY '<PASSWORD>';"
+sudo mysql -e "GRANT ALL PRIVILEGES ON zabbix.* TO 'zabbix'@'localhost';"
+sudo mysql -e "SET GLOBAL log_bin_trust_function_creators = 1;"
+
+zcat /usr/share/zabbix-server-mysql/schema.sql.gz | sudo mysql zabbix
+zcat /usr/share/zabbix-server-mysql/images.sql.gz | sudo mysql zabbix
+zcat /usr/share/zabbix-server-mysql/data.sql.gz | sudo mysql zabbix
+```
+
+Check it landed:
+
+```bash
+sudo mysql zabbix -e "SHOW TABLES;" | head
+```
+
+### 4. Server and PHP
+
+```bash
+sudo sed -i 's/^# DBPassword=.*/DBPassword=<PASSWORD>/' /etc/zabbix/zabbix_server.conf
+sudo systemctl enable --now zabbix-server
+sudo a2enconf zabbix-frontend-php
+sudo systemctl restart apache2
+```
+
+The setup wizard refuses to run until PHP limits are raised:
+
+```bash
+sudo sh -c 'for f in /etc/php/*/apache2/php.ini; do sed -i "s/^post_max_size = .*/post_max_size = 16M/; s/^max_execution_time = .*/max_execution_time = 300/; s/^max_input_time = .*/max_input_time = 300/" "$f"; done'
+sudo systemctl restart apache2
+```
+
+### 5. Frontend
+
+Open `http://192.168.56.101/zabbix` and walk the wizard. Database type **MySQL**, host `localhost`, port `0`, database `zabbix`, the user created above.
+
+If the wizard cannot write its config file, download the generated file and place it by hand:
+
+```bash
+sudo chown www-data:www-data /etc/zabbix/zabbix.conf.php
+```
+
+Log in as `Admin` with password `zabbix`, then change it.
+
+### 6. Monitor the domain controller
+
+```bash
+sudo apt install -y zabbix-agent2
+sudo systemctl enable --now zabbix-agent2
+```
+
+In the web UI: **Data collection → Hosts → Create host**.
+
+- Host name: `dc1`
+- Host group: `Linux servers`
+- Template: `Linux by Zabbix agent`
+- Agent interface: `127.0.0.1`, port `10050`
+
+The host turns green within a minute. Both `dc1` and `Zabbix server` should show as available, with items, triggers and graphs populated.
+
+## Zabbix problems I hit
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `Unable to locate package zabbix-apache-conf` / `zabbix-sql-scripts` | package layout differs on this release | install without them |
+| Wizard only offers PostgreSQL | `php-mysql` not installed | install it and restart Apache |
+| `Access denied for user 'root'@'localhost'` | user field left as `root` | use the `zabbix` database user |
+| `Unable to create the configuration file` | `/etc/zabbix/web` missing or wrong owner | create it and `chown www-data` |
+| HTTP 500 after writing the config | a stray line inside the PHP file | remove it, restart Apache |
+| Deprecation warnings on the dashboard | Zabbix not fully adapted to PHP 8.5 | cosmetic, ignore |
